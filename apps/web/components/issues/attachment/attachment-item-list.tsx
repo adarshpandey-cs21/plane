@@ -1,0 +1,202 @@
+/**
+ * Copyright (c) 2023-present Plane Software, Inc. and contributors
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * See the LICENSE file for details.
+ */
+
+import { useCallback, useMemo, useState } from "react";
+import { observer } from "mobx-react";
+import type { FileRejection } from "react-dropzone";
+import { useDropzone } from "react-dropzone";
+import { UploadOutline } from "@makeplane/propel/icons";
+import { useTranslation } from "@plane/i18n";
+import { setToast } from "@plane/blocks/toast";
+import type { TIssueServiceType } from "@plane/types";
+import { EIssueServiceType } from "@plane/types";
+import { getFileExtension, getFileName, getFileURL } from "@plane/utils";
+// hooks
+import { useIssueDetail } from "@/hooks/store/use-issue-detail";
+// plane web hooks
+import { useFileSize } from "@/hooks/use-file-size";
+// types
+import type { TAttachmentHelpers } from "../issue-detail-widgets/attachments/helper";
+// components
+import { IssueAttachmentsListItem } from "./attachment-list-item";
+import { IssueAttachmentsUploadItem } from "./attachment-list-upload-item";
+import { AttachmentPreview, isPreviewableFile } from "./attachment-preview";
+// types
+import { IssueAttachmentDeleteModal } from "./delete-attachment-modal";
+
+type TIssueAttachmentItemList = {
+  workspaceSlug: string;
+  projectId: string;
+  issueId: string;
+  attachmentHelpers: TAttachmentHelpers;
+  disabled?: boolean;
+  issueServiceType?: TIssueServiceType;
+};
+
+export const IssueAttachmentItemList = observer(function IssueAttachmentItemList(props: TIssueAttachmentItemList) {
+  const {
+    workspaceSlug,
+    projectId,
+    issueId,
+    attachmentHelpers,
+    disabled,
+    issueServiceType = EIssueServiceType.ISSUES,
+  } = props;
+  const { t } = useTranslation();
+  // states
+  const [isUploading, setIsUploading] = useState(false);
+  const [previewAttachmentId, setPreviewAttachmentId] = useState<string | null>(null);
+  // store hooks
+  const {
+    attachment: { getAttachmentsByIssueId, getAttachmentById },
+    attachmentDeleteModalId,
+    toggleDeleteAttachmentModal,
+    fetchActivities,
+  } = useIssueDetail(issueServiceType);
+  const { operations: attachmentOperations, snapshot: attachmentSnapshot } = attachmentHelpers;
+  const { create: createAttachment } = attachmentOperations;
+  const { uploadStatus } = attachmentSnapshot;
+  // file size
+  const { maxFileSize } = useFileSize();
+  // derived values
+  const issueAttachments = getAttachmentsByIssueId(issueId);
+
+  // Compute list of previewable attachment IDs for navigation
+  const previewableIds = useMemo(() => {
+    if (!issueAttachments) return [];
+    return issueAttachments.filter((id) => {
+      const att = getAttachmentById(id);
+      if (!att) return false;
+      const ext = getFileExtension(att.attributes.name ?? "");
+      return isPreviewableFile(ext);
+    });
+  }, [issueAttachments, getAttachmentById]);
+
+  const previewIndex = previewAttachmentId ? previewableIds.indexOf(previewAttachmentId) : -1;
+  const previewAttachment = previewAttachmentId ? getAttachmentById(previewAttachmentId) : undefined;
+  const previewFileName = getFileName(previewAttachment?.attributes.name ?? "");
+  const previewFileExtension = getFileExtension(previewAttachment?.attributes.name ?? "");
+  const previewFileURL = getFileURL(previewAttachment?.asset_url ?? "");
+
+  const handlePrev = useCallback(() => {
+    if (previewIndex > 0) setPreviewAttachmentId(previewableIds[previewIndex - 1]);
+  }, [previewIndex, previewableIds]);
+
+  const handleNext = useCallback(() => {
+    if (previewIndex < previewableIds.length - 1) setPreviewAttachmentId(previewableIds[previewIndex + 1]);
+  }, [previewIndex, previewableIds]);
+
+  // handlers
+  const handleFetchPropertyActivities = useCallback(() => {
+    fetchActivities(workspaceSlug, projectId, issueId);
+  }, [fetchActivities, workspaceSlug, projectId, issueId]);
+
+  const onDrop = useCallback(
+    (acceptedFiles: File[], rejectedFiles: FileRejection[]) => {
+      const totalAttachedFiles = acceptedFiles.length + rejectedFiles.length;
+
+      if (rejectedFiles.length === 0) {
+        const currentFile: File = acceptedFiles[0];
+        if (!currentFile || !workspaceSlug) return;
+
+        setIsUploading(true);
+        createAttachment(currentFile)
+          .catch(() => {
+            setToast({
+              type: "error",
+              title: t("toast.error"),
+              message: t("attachment.error"),
+            });
+          })
+          .finally(() => {
+            handleFetchPropertyActivities();
+            setIsUploading(false);
+          });
+        return;
+      }
+
+      setToast({
+        type: "error",
+        title: t("toast.error"),
+        message:
+          totalAttachedFiles > 1
+            ? t("attachment.only_one_file_allowed")
+            : t("attachment.file_size_limit", { size: maxFileSize / 1024 / 1024 }),
+      });
+      return;
+    },
+    [createAttachment, maxFileSize, workspaceSlug, handleFetchPropertyActivities, t]
+  );
+
+  const { getRootProps, getInputProps, isDragActive } = useDropzone({
+    onDrop,
+    maxSize: maxFileSize,
+    multiple: false,
+    disabled: isUploading || disabled,
+  });
+
+  return (
+    <>
+      {/* Lightbox — rendered outside the dropzone to avoid event conflicts */}
+      {previewAttachmentId && previewFileURL && (
+        <AttachmentPreview
+          isOpen={Boolean(previewAttachmentId)}
+          onClose={() => setPreviewAttachmentId(null)}
+          fileURL={previewFileURL}
+          fileName={previewFileName}
+          fileExtension={previewFileExtension}
+          onPrev={handlePrev}
+          onNext={handleNext}
+          hasPrev={previewIndex > 0}
+          hasNext={previewIndex < previewableIds.length - 1}
+          currentIndex={previewIndex}
+          totalCount={previewableIds.length}
+        />
+      )}
+      {uploadStatus?.map((status) => (
+        <IssueAttachmentsUploadItem key={status.id} uploadStatus={status} />
+      ))}
+      {issueAttachments && (
+        <>
+          {attachmentDeleteModalId && (
+            <IssueAttachmentDeleteModal
+              isOpen={Boolean(attachmentDeleteModalId)}
+              onClose={() => toggleDeleteAttachmentModal(null)}
+              attachmentOperations={attachmentOperations}
+              attachmentId={attachmentDeleteModalId}
+              issueServiceType={issueServiceType}
+            />
+          )}
+          <div
+            {...getRootProps()}
+            className={`relative flex flex-col ${isDragActive && issueAttachments.length < 3 ? "min-h-[200px]" : ""} ${disabled ? "cursor-not-allowed" : "cursor-pointer"}`}
+          >
+            <input {...getInputProps()} />
+            {isDragActive && (
+              <div className="absolute top-0 left-0 z-30 flex h-full w-full items-center justify-center bg-surface-2/75">
+                <div className="flex items-center justify-center rounded-md bg-surface-1 p-1">
+                  <div className="flex flex-col items-center justify-center rounded-md border border-dashed border-strong px-5 py-6">
+                    <UploadOutline className="size-7" />
+                    <span className="text-body-xs-regular text-tertiary">{t("attachment.drag_and_drop")}</span>
+                  </div>
+                </div>
+              </div>
+            )}
+            {issueAttachments?.map((attachmentId) => (
+              <IssueAttachmentsListItem
+                key={attachmentId}
+                attachmentId={attachmentId}
+                disabled={disabled}
+                issueServiceType={issueServiceType}
+                onPreview={setPreviewAttachmentId}
+              />
+            ))}
+          </div>
+        </>
+      )}
+    </>
+  );
+});
